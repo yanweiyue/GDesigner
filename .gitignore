@@ -6,6 +6,7 @@
 *.log
 *.ipynb
 *.sh
+!scripts/*.sh
 *.ps1
 .pyc
 

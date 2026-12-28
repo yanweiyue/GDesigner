@@ -1,233 +1,168 @@
+from fractions import Fraction
+import math
 import re
+from typing import Optional
 
 def gsm_data_process(dataset):
-    # extract the question, step and answer
     list_data_dict = []
     for data in dataset:
-        item = {"task":data["question"]}
-        raw_answer = data["answer"]
-        raw_answer_list = raw_answer.split("\n####")
-        item["step"] = raw_answer_list[0].strip()
-        item["answer"] = raw_answer_list[-1].replace(",", "").strip()
+        task = data.get("question") or data.get("task") or data.get("problem") or ""
+        raw_answer = str(data.get("answer") if data.get("answer") is not None else data.get("final_answer", ""))
+        item = {"task": task}
+        if "\n####" in raw_answer:
+            parts = raw_answer.split("\n####")
+            item["step"] = parts[0].strip()
+            item["answer"] = parts[-1].replace(",", "").strip()
+        elif "####" in raw_answer:
+            parts = raw_answer.split("####")
+            item["step"] = parts[0].strip()
+            item["answer"] = parts[-1].replace(",", "").strip()
+        else:
+            item["step"] = str(data.get("step", "")).strip()
+            item["answer"] = raw_answer.replace(",", "").strip()
         list_data_dict.append(item)
-
     return list_data_dict
 
-
-def gsm_get_predict(pred_str):
-    if('The answer is ' in pred_str):
-        pred = pred_str.split('The answer is ')[-1].strip()
-    elif('the answer is ' in pred_str):
-        pred = pred_str.split('the answer is ')[-1].strip()
-    elif 'boxed' in pred_str:
-        ans = pred_str.split('boxed')[-1]
-        if (ans[0] == '{'):
-            stack = 1
-            a = ''
-            for c in ans[1:]:
-                if (c == '{'):
-                    stack += 1
-                    a += c
-                elif (c == '}'):
-                    stack -= 1
-                    if (stack == 0): break
-                    a += c
-                else:
-                    a += c
-        else:
-            a = ans.split('$')[0].strip()
-        a = _strip_string(a)
-        pred=a
+def _extract_last_boxed(text: str) -> Optional[str]:
+    idx = text.rfind("\\boxed")
+    if idx == -1:
+        idx = text.rfind("boxed")
+        if idx == -1:
+            return None
+        rest = text[idx + len("boxed") :].lstrip()
     else:
-        pattern = '-?\d*\.?\d+'
-        pred = re.findall(pattern, pred_str)
-        if(len(pred) >= 1):
-            # print(pred_str)
-            pred = pred[-1]
-        else: pred = ''
-    
-    if pred != "":
-        if pred[-1] == ".":
-            pred = pred[:-1]
-        if pred[-1] == "/":
-            pred = pred[:-1]
-            
-    pred=_strip_string(pred)
-    
-    if 'boxed' in pred:
-        ans = pred.split('boxed')[-1]
-        if (ans[0] == '{'):
-            stack = 1
-            a = ''
-            for c in ans[1:]:
-                if (c == '{'):
-                    stack += 1
-                    a += c
-                elif (c == '}'):
-                    stack -= 1
-                    if (stack == 0): break
-                    a += c
-                else:
-                    a += c
-        else:
-            a = ans.split('$')[0].strip()
-        a = _strip_string(a)
-        pred=a
-        
-    if pred.isdigit():
-        return pred
-    else:
-        matches = re.findall(r'\d+', pred)
-        return matches[-1] if matches else '0'
+        rest = text[idx + len("\\boxed") :].lstrip()
 
+    if not rest:
+        return None
+    if rest[0] == "{":
+        depth = 0
+        buf = []
+        for ch in rest[1:]:
+            if ch == "{":
+                depth += 1
+                buf.append(ch)
+            elif ch == "}":
+                if depth == 0:
+                    return "".join(buf).strip()
+                depth -= 1
+                buf.append(ch)
+            else:
+                buf.append(ch)
+        return "".join(buf).strip()
+    return rest.split("$")[0].split("\n")[0].strip()
 
-def _fix_sqrt(string):
-    if "\\sqrt" not in string:
-        return string
-    splits = string.split("\\sqrt")
-    new_string = splits[0]
-    for split in splits[1:]:
-        if split[0] != "{":
-            a = split[0]
-            new_substr = "\\sqrt{" + a + "}" + split[1:]
-        else:
-            new_substr = "\\sqrt" + split
-        new_string += new_substr
-    return new_string
+def _clean_latex_expr(expr: str) -> str:
+    s = expr.strip()
+    s = s.replace("\n", " ")
+    s = s.replace("\\!", "").replace("\\,", "").replace("\\ ", "")
+    s = s.replace("\\left", "").replace("\\right", "")
+    s = s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac")
+    s = s.replace("\\$", "").replace("$", "")
+    s = s.replace("\\%", "").replace("%", "")
+    s = re.sub(r"\\text\{[^}]*\}", "", s)
+    s = re.sub(r"\\mathrm\{[^}]*\}", "", s)
+    s = s.replace("^{\\circ}", "").replace("^\\circ", "")
+    s = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", s)
+    s = s.strip()
+    s = re.sub(r"\\frac\s*\{\s*([+-]?\d+(?:\.\d+)?)\s*\}\s*\{\s*([+-]?\d+(?:\.\d+)?)\s*\}", r"\1/\2", s)
+    s = re.sub(r"\\frac\s*([0-9])\s*([0-9])", r"\1/\2", s)
+    s = s.strip(" \t\r\n.,;:")
+    if s.startswith("(") and s.endswith(")"):
+        s = s[1:-1].strip()
+    return s
+
+_NUM_OR_FRAC_RE = re.compile(
+    r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:\s*/\s*[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)?|[+-]?\.\d+"
+)
+
+def parse_math_number(val: str) -> Optional[float]:
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return None if (math.isnan(val) or math.isinf(val)) else float(val)
+    s = _clean_latex_expr(str(val))
+    if not s:
+        return None
+    if "=" in s:
+        s = s.split("=")[-1].strip()
+    s_nocomma = re.sub(r"(?<=\d),(?=\d)", "", s)
+    if re.fullmatch(r"[+-]?\d+\s*/\s*[+-]?\d+", s_nocomma):
+        num_s, den_s = [p.strip() for p in s_nocomma.split("/", 1)]
+        den = int(den_s)
+        if den == 0:
+            return None
+        return float(Fraction(int(num_s), den))
+    if re.fullmatch(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)", s_nocomma):
+        try:
+            return float(s_nocomma)
+        except ValueError:
+            return None
+    if "/" in s_nocomma and len(s_nocomma.split("/")) == 2:
+        a_s, b_s = [p.strip() for p in s_nocomma.split("/", 1)]
+        try:
+            a, b = float(a_s), float(b_s)
+            if b != 0:
+                return a / b
+        except ValueError:
+            pass
+    return None
+
+def _format_canonical_number(val: float) -> str:
+    if abs(val - round(val)) < 1e-9:
+        return str(int(round(val)))
+    s = f"{val:.10f}".rstrip("0").rstrip(".")
+    return "0" if s in {"-0", ""} else s
+
+def gsm_get_predict(pred_str: str) -> str:
+    if not isinstance(pred_str, str) or not pred_str.strip():
+        return ""
+
+    candidate: Optional[str] = None
+    boxed = _extract_last_boxed(pred_str)
+    if boxed is not None:
+        candidate = boxed
+
+    if candidate is None and "####" in pred_str:
+        candidate = pred_str.split("####")[-1].strip().splitlines()[0].strip()
+
+    if candidate is None:
+        matches = list(re.finditer(r"(?:final\s+)?answer\s*(?:is|:)\s*", pred_str, re.I))
+        if matches:
+            tail = pred_str[matches[-1].end() :].strip()
+            first_line = tail.splitlines()[0].strip() if tail else ""
+            sub_boxed = _extract_last_boxed(first_line)
+            candidate = sub_boxed if sub_boxed is not None else first_line
+
+    if candidate is not None:
+        cleaned = _clean_latex_expr(candidate)
+        val = parse_math_number(cleaned)
+        if val is not None:
+            return _format_canonical_number(val)
+        toks = _NUM_OR_FRAC_RE.findall(cleaned)
+        for tok in reversed(toks):
+            val = parse_math_number(tok)
+            if val is not None:
+                return _format_canonical_number(val)
+
+    cleaned_all = _clean_latex_expr(pred_str)
+    toks = _NUM_OR_FRAC_RE.findall(cleaned_all)
+    for tok in reversed(toks):
+        val = parse_math_number(tok)
+        if val is not None:
+            return _format_canonical_number(val)
+
+    return ""
+
+def math_answers_equal(pred: str, gold: str, tol: float = 1e-4) -> bool:
+    p_val = parse_math_number(pred)
+    g_val = parse_math_number(gold)
+    if p_val is None or g_val is None:
+        return bool(pred and gold and pred.strip() == gold.strip())
+    return math.isclose(p_val, g_val, rel_tol=tol, abs_tol=tol)
 
 def delete_extra_zero(n):
-    try:
-        n=float(n)
-    except:
-        print("None {}".format(n))
-        return n
-    if isinstance(n, int):
+    val = parse_math_number(str(n))
+    if val is None:
         return str(n)
-    if isinstance(n, float):
-        n = str(n).rstrip('0')
-        n = int(n.rstrip('.')) if n.endswith('.') else float(n)
-        n=str(n)
-        return n
-
-def _fix_fracs(string):
-    substrs = string.split("\\frac")
-    new_str = substrs[0]
-    if len(substrs) > 1:
-        substrs = substrs[1:]
-        for substr in substrs:
-            new_str += "\\frac"
-            if substr[0] == "{":
-                new_str += substr
-            else:
-                try:
-                    assert len(substr) >= 2
-                except:
-                    return string
-                a = substr[0]
-                b = substr[1]
-                if b != "{":
-                    if len(substr) > 2:
-                        post_substr = substr[2:]
-                        new_str += "{" + a + "}{" + b + "}" + post_substr
-                    else:
-                        new_str += "{" + a + "}{" + b + "}"
-                else:
-                    if len(substr) > 2:
-                        post_substr = substr[2:]
-                        new_str += "{" + a + "}" + b + post_substr
-                    else:
-                        new_str += "{" + a + "}" + b
-    string = new_str
-    return string
-
-def _fix_a_slash_b(string):
-    if len(string.split("/")) != 2:
-        return string
-    a = string.split("/")[0]
-    b = string.split("/")[1]
-    try:
-        a = int(a)
-        b = int(b)
-        assert string == "{}/{}".format(a, b)
-        new_string = "\\frac{" + str(a) + "}{" + str(b) + "}"
-        return new_string
-    except:
-        return string
-
-def _remove_right_units(string):
-    # "\\text{ " only ever occurs (at least in the val set) when describing units
-    if "\\text{ " in string:
-        splits = string.split("\\text{ ")
-        assert len(splits) == 2
-        return splits[0]
-    else:
-        return string
-
-def _strip_string(string):
-    # linebreaks
-    string = string.replace("\n", "")
-    # print(string)
-
-    # remove inverse spaces
-    string = string.replace("\\!", "")
-    # print(string)
-
-    # replace \\ with \
-    string = string.replace("\\\\", "\\")
-    # print(string)
-
-    # replace tfrac and dfrac with frac
-    string = string.replace("tfrac", "frac")
-    string = string.replace("dfrac", "frac")
-    # print(string)
-
-    # remove \left and \right
-    string = string.replace("\\left", "")
-    string = string.replace("\\right", "")
-    # print(string)
-
-    # Remove circ (degrees)
-    string = string.replace("^{\\circ}", "")
-    string = string.replace("^\\circ", "")
-
-    # remove dollar signs
-    string = string.replace("\\$", "")
-
-    # remove units (on the right)
-    string = _remove_right_units(string)
-
-    # remove percentage
-    string = string.replace("\\%", "")
-    string = string.replace("\%", "")
-
-    # " 0." equivalent to " ." and "{0." equivalent to "{." Alternatively, add "0" if "." is the start of the string
-    string = string.replace(" .", " 0.")
-    string = string.replace("{.", "{0.")
-    # if empty, return empty string
-    if len(string) == 0:
-        return string
-    if string[0] == ".":
-        string = "0" + string
-
-    # to consider: get rid of e.g. "k = " or "q = " at beginning
-    if len(string.split("=")) == 2:
-        if len(string.split("=")[0]) <= 2:
-            string = string.split("=")[1]
-
-    # fix sqrt3 --> sqrt{3}
-    string = _fix_sqrt(string)
-
-    # remove spaces
-    string = string.replace(" ", "")
-
-    # \frac1b or \frac12 --> \frac{1}{b} and \frac{1}{2}, etc. Even works with \frac1{72} (but not \frac{72}1). Also does a/b --> \\frac{a}{b}
-    string = _fix_fracs(string)
-
-    # manually change 0.5 --> \frac{1}{2}
-    if string == "0.5":
-        string = "\\frac{1}{2}"
-
-    # NOTE: X/Y changed to \frac{X}{Y} in dataset, but in simple cases fix in case the model output is X/Y
-    string = _fix_a_slash_b(string)
-
-    return string
+    return _format_canonical_number(val)

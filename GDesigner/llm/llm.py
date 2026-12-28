@@ -1,12 +1,11 @@
 from abc import ABC, abstractmethod
-from typing import List, Union, Optional
+from typing import List, Optional, Union
 
 from GDesigner.llm.format import Message
 
-
 class LLM(ABC):
-    DEFAULT_MAX_TOKENS = 1000
-    DEFAULT_TEMPERATURE = 0.2
+    DEFAULT_MAX_TOKENS = 8192
+    DEFAULT_TEMPERATURE = 0.6
     DEFUALT_NUM_COMPLETIONS = 1
 
     @abstractmethod
@@ -16,8 +15,7 @@ class LLM(ABC):
         max_tokens: Optional[int] = None,
         temperature: Optional[float] = None,
         num_comps: Optional[int] = None,
-        ) -> Union[List[str], str]:
-
+    ) -> Union[List[str], str]:
         pass
 
     @abstractmethod
@@ -27,6 +25,5 @@ class LLM(ABC):
         max_tokens: Optional[int] = None,
         temperature: Optional[float] = None,
         num_comps: Optional[int] = None,
-        ) -> Union[List[str], str]:
-
+    ) -> Union[List[str], str]:
         pass

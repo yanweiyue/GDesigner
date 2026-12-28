@@ -1,8 +1,10 @@
-from typing import Type
-from class_registry import ClassRegistry
+from __future__ import annotations
 
-from GDesigner.graph import Node
+from typing import TYPE_CHECKING, Type
+from GDesigner.utils.registry import ClassRegistry
 
+if TYPE_CHECKING:
+    from GDesigner.graph.node import Node
 
 class AgentRegistry:
     registry = ClassRegistry()
@@ -10,13 +12,13 @@ class AgentRegistry:
     @classmethod
     def register(cls, *args, **kwargs):
         return cls.registry.register(*args, **kwargs)
-    
+
     @classmethod
     def keys(cls):
         return cls.registry.keys()
 
     @classmethod
-    def get(cls, name: str, *args, **kwargs) -> Node:
+    def get(cls, name: str, *args, **kwargs) -> "Node":
         return cls.registry.get(name, *args, **kwargs)
 
     @classmethod

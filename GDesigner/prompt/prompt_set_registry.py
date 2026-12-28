@@ -1,6 +1,5 @@
 from typing import Type
-from class_registry import ClassRegistry
-
+from GDesigner.utils.registry import ClassRegistry
 from GDesigner.prompt.prompt_set import PromptSet
 
 class PromptSetRegistry:
@@ -9,7 +8,7 @@ class PromptSetRegistry:
     @classmethod
     def register(cls, *args, **kwargs):
         return cls.registry.register(*args, **kwargs)
-    
+
     @classmethod
     def keys(cls):
         return cls.registry.keys()

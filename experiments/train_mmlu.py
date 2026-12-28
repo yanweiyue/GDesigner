@@ -1,81 +1,70 @@
-import torch
-from typing import Iterator
-import pandas as pd
-import numpy as np
-import time
 import asyncio
-from typing import List
-import copy
+import time
+from typing import Iterator, List
 
-from GDesigner.graph.graph import Graph
+import numpy as np
+import torch
+
+from GDesigner.graph.graph import Graph, compute_reinforce_advantages
 from experiments.accuracy import Accuracy
-from GDesigner.utils.globals import Cost, PromptTokens, CompletionTokens
 
-async def train(graph:Graph,
-            dataset,
-            num_iters:int=100,
-            num_rounds:int=1,
-            lr:float=0.1,
-            batch_size:int = 4,
-          ) -> None:
-    
-    def infinite_data_loader() -> Iterator[pd.DataFrame]:
-            perm = np.random.permutation(len(dataset))
-            while True:
-                for idx in perm:
-                    record = dataset[idx.item()]
-                    yield record
-    
+async def train(
+    graph: Graph,
+    dataset,
+    num_iters: int = 10,
+    num_rounds: int = 3,
+    lr: float = 0.01,
+    batch_size: int = 4,
+    num_samples: int = 4,
+) -> None:
+    def infinite_data_loader() -> Iterator:
+        perm = np.random.permutation(len(dataset))
+        while True:
+            for idx in perm:
+                yield dataset[int(idx)]
+
     loader = infinite_data_loader()
-    
-    optimizer = torch.optim.Adam(graph.gcn.parameters(), lr=lr)    
-    graph.gcn.train()
+    params = graph.trainable_parameters()
+    if not params:
+        return
+    optimizer = torch.optim.Adam(params, lr=lr)
+    ema_baseline = 0.5
+
     for i_iter in range(num_iters):
-        print(f"Iter {i_iter}", 80*'-')
         start_ts = time.time()
         correct_answers = []
-        answer_log_probs = []
-
-        for i_record, record in zip(range(batch_size), loader):
-            realized_graph = copy.deepcopy(graph)
-            realized_graph.gcn = graph.gcn
-            realized_graph.mlp = graph.mlp
+        tasks = []
+        clones = []
+        for _, record in zip(range(batch_size), loader):
             input_dict = dataset.record_to_input(record)
-            print(input_dict)
-            answer_log_probs.append(asyncio.create_task(realized_graph.arun(input_dict,num_rounds)))
-            correct_answer = dataset.record_to_target_answer(record)
-            correct_answers.append(correct_answer)
-        
-        raw_results = await asyncio.gather(*answer_log_probs)
-        raw_answers, log_probs = zip(*raw_results)
-        loss_list: List[torch.Tensor] = []
-        utilities: List[float] = []
-        answers: List[str] = []
-        
-        for raw_answer, log_prob, correct_answer in zip(raw_answers, log_probs, correct_answers):
-            answer = dataset.postprocess_answer(raw_answer)
-            answers.append(answer)
-            assert isinstance(correct_answer, str), \
-                    f"String expected but got {correct_answer} of type {type(correct_answer)} (1)"
-            accuracy = Accuracy()
-            accuracy.update(answer, correct_answer)
-            utility = accuracy.get()
-            utilities.append(utility)
-            single_loss = - log_prob * utility
-            loss_list.append(single_loss)
-            print(f"correct answer:{correct_answer}")
-    
-        total_loss = torch.mean(torch.stack(loss_list))
-        optimizer.zero_grad() 
-        total_loss.backward()
-        optimizer.step()
+            target = dataset.record_to_target_answer(record)
+            for _ in range(max(1, num_samples)):
+                realized_graph = graph.clone_for_execution()
+                clones.append(realized_graph)
+                tasks.append(asyncio.create_task(realized_graph.arun(input_dict, num_rounds)))
+                correct_answers.append(target)
 
-        print("raw_answers:",raw_answers)
-        print("answers:",answers)
-        print(f"Batch time {time.time() - start_ts:.3f}")
-        print("utilities:", utilities) # [0.0, 0.0, 0.0, 1.0]
-        print("loss:", total_loss.item()) # 4.6237263679504395
-        print(f"Cost {Cost.instance().value}")
-        print(f"PromptTokens {PromptTokens.instance().value}")
-        print(f"CompletionTokens {CompletionTokens.instance().value}")
-        
+        raw_results = await asyncio.gather(*tasks)
+        raw_answers, log_probs = zip(*raw_results)
+        utilities: List[float] = []
+        for raw_answer, correct_answer in zip(raw_answers, correct_answers):
+            answer = dataset.postprocess_answer(raw_answer)
+            acc = Accuracy()
+            acc.update(answer, correct_answer)
+            utilities.append(acc.get())
+
+        advantages, ema_baseline = compute_reinforce_advantages(utilities, max(1, num_samples), ema_baseline)
+        utility_loss = torch.mean(torch.stack([-lp * adv for lp, adv in zip(log_probs, advantages)]))
+        kl_loss = torch.mean(torch.stack([c.last_aux_losses["kl_loss"] for c in clones]))
+        anchor_loss = torch.mean(torch.stack([c.last_aux_losses["anchor_loss"] for c in clones]))
+        sparse_loss = torch.mean(torch.stack([c.last_aux_losses["sparse_loss"] for c in clones]))
+        total_loss = utility_loss + kl_loss + anchor_loss + sparse_loss
+
+        optimizer.zero_grad()
+        if total_loss.requires_grad:
+            total_loss.backward()
+            optimizer.step()
+
+        print(f"Iter {i_iter} | time={time.time() - start_ts:.2f}s | utilities={utilities} | loss={total_loss.item():.4f}")
+
+    graph.eval_mode()
